@@ -39,6 +39,8 @@ from datetime import datetime
 import exiftool
 from PIL import Image, ExifTags
 
+import image_deployment_mapping
+
 
 class ExifTool(object):
 
@@ -130,7 +132,11 @@ def resize_and_compress_image(filepath, max_size=2000, max_file_size_kb=900):
         print(f"Error processing {filepath}: {e}")
 
 
-def get_timestamp_code_for_filename(filename: str) -> str:
+def get_timestamp_code_and_source_for_filename(filename: str) -> tuple:
+    """
+    Returns (timestamp_code, from_exif). from_exif is False when the image has no
+    EXIF DateTimeOriginal and the current time was used instead.
+    """
     try:
         with exiftool.ExifTool() as et:
             metadata = et.get_metadata(filename)
@@ -138,21 +144,20 @@ def get_timestamp_code_for_filename(filename: str) -> str:
         with exiftool.ExifTool() as et:
             result = et.execute_json(filename)
             metadata = result[0] if result else {}
-    
-    if "EXIF:DateTimeOriginal" in metadata:
+
+    from_exif = "EXIF:DateTimeOriginal" in metadata
+    if from_exif:
         datetime_string = metadata["EXIF:DateTimeOriginal"]
         datetime_obj = datetime.strptime(datetime_string, "%Y:%m:%d %H:%M:%S")
     else:
+        print(f"WARNING: no EXIF DateTimeOriginal for {filename}; using current time")
         datetime_obj = datetime.now()
-    
-    year = str(datetime_obj.year)
-    month = str(datetime_obj.month).zfill(2)
-    day = str(datetime_obj.day).zfill(2)
-    hour = str(datetime_obj.hour).zfill(2)
-    minute = str(datetime_obj.minute).zfill(2)
-    second = str(datetime_obj.second).zfill(2)
 
-    return f"{year}{month}{day}{hour}{minute}{second}"
+    return datetime_obj.strftime("%Y%m%d%H%M%S"), from_exif
+
+
+def get_timestamp_code_for_filename(filename: str) -> str:
+    return get_timestamp_code_and_source_for_filename(filename)[0]
 
 
 def change_file_size_and_copyright(
@@ -188,6 +193,10 @@ def copy_raw_images_change_file_size_and_copyright(
     rename: bool = False,
     camera_number: str = None,
     sd_card_number: str = None,
+    image_deployment_map_path: str = image_deployment_mapping.DEFAULT_MAP_PATH,
+    deployments_source: str = None,
+    tolerance_hours: float = image_deployment_mapping.DEFAULT_TOLERANCE_HOURS,
+    write_to_database: bool = False,
 ) -> None:
     extra_args = {"StorageClass": "DEEP_ARCHIVE"}
 
@@ -218,14 +227,19 @@ def copy_raw_images_change_file_size_and_copyright(
 
     # Copy and optionally rename images from raw_images_path to processed_images_path
     files_uploaded = []
+    renamed_files = []
+    renamed_files_without_exif = set()
     for filename in os.listdir(path_to_raw_images):
         # Only process unhidden images
         if not filename.startswith("."):
             raw_filepath = os.path.join(path_to_raw_images, filename)
             if rename:
-                timestamp_code = get_timestamp_code_for_filename(raw_filepath)
+                timestamp_code, from_exif = get_timestamp_code_and_source_for_filename(raw_filepath)
                 filename_with_prefix = f"C{camera_number_with_leading_zeros}_SD{sd_card_number_with_leading_zeros}_{timestamp_code}_{filename}"
                 dest_filename = filename_with_prefix
+                renamed_files.append(dest_filename)
+                if not from_exif:
+                    renamed_files_without_exif.add(dest_filename)
             else:
                 dest_filename = filename
             processed_filepath = os.path.join(
@@ -246,6 +260,17 @@ def copy_raw_images_change_file_size_and_copyright(
     if response == 'y':
         print(f"\nSuccessfully uploaded {len(files_uploaded)} files.")
 
+    # Record image -> deployment_number now that files have their final names
+    if rename:
+        image_deployment_mapping.map_and_record(
+            renamed_files,
+            output_csv=image_deployment_map_path,
+            deployments_source=deployments_source,
+            tolerance_hours=tolerance_hours,
+            write_to_database=write_to_database,
+            images_without_exif_timestamp=renamed_files_without_exif,
+        )
+
     change_file_size_and_copyright(path_to_processed_images)
 
 
@@ -256,6 +281,10 @@ def completely_process_images_from_sd_card(
     camera_number: int,
     sd_card_number: int,
     bucket_name: str,
+    image_deployment_map_path: str = image_deployment_mapping.DEFAULT_MAP_PATH,
+    deployments_source: str = None,
+    tolerance_hours: float = image_deployment_mapping.DEFAULT_TOLERANCE_HOURS,
+    write_to_database: bool = False,
 ):
     extra_args = {"StorageClass": "DEEP_ARCHIVE"}
     camera_number_with_leading_zeros = str(camera_number).zfill(3)
@@ -267,15 +296,31 @@ def completely_process_images_from_sd_card(
     # https://stackoverflow.com/questions/82831/how-do-i-check-whether-a-file-exists-without-exceptions
 
     # Copy images from memory_card_path to raw_images_path
+    renamed_files = []
+    renamed_files_without_exif = set()
     for filename in os.listdir(memory_card_path):
         # Only process unhidden images
         if not filename.startswith("."):
             sd_filepath = os.path.join(memory_card_path, filename)
-            timestamp_code = get_timestamp_code_for_filename(sd_filepath)
+            timestamp_code, from_exif = get_timestamp_code_and_source_for_filename(sd_filepath)
             filename_with_prefix = f"C{camera_number_with_leading_zeros}_SD{sd_card_number_with_leading_zeros}_{timestamp_code}_{filename}"
             raw_images_filepath = os.path.join(path_to_raw_images, filename_with_prefix)
             print(f"copying {sd_filepath} to {raw_images_filepath}")
             shutil.copy(sd_filepath, raw_images_filepath)
+            renamed_files.append(filename_with_prefix)
+            if not from_exif:
+                renamed_files_without_exif.add(filename_with_prefix)
+
+    # Record image -> deployment_number now that files have their final names.
+    # Done before the S3 prompt so mismatches are visible before uploading.
+    image_deployment_mapping.map_and_record(
+        renamed_files,
+        output_csv=image_deployment_map_path,
+        deployments_source=deployments_source,
+        tolerance_hours=tolerance_hours,
+        write_to_database=write_to_database,
+        images_without_exif_timestamp=renamed_files_without_exif,
+    )
 
     # Ask if files should be uploaded to s3
     response = input(f"Do you want to upload files to s3? (y/n): ").strip().lower()
@@ -384,6 +429,8 @@ def get_args():
         required=True,
         help="name of s3 bucket to upload files to",
     )
+    # Deployment mapping options (only used when --rename is set)
+    image_deployment_mapping.add_mapping_args(copy_raw_image_file_size_and_copyright_parser)
 
     from_sd_card_parser = subparsers.add_parser(
         "completely_process_images_from_sd_card",
@@ -426,6 +473,7 @@ def get_args():
         required=True,
         help="name of s3 bucket to upload files to",
     )
+    image_deployment_mapping.add_mapping_args(from_sd_card_parser)
 
     namespace_args = parser.parse_args()
     subcommand = namespace_args.func

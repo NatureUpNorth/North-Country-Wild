@@ -17,9 +17,9 @@ from psycopg2.pool import SimpleConnectionPool
 
 _POOL: Dict[str, Any] = {}
 _PID = os.getpid()
-_REGION_NAME = "us-east-2"
+_REGION_NAME = "us-east-1"
 _PARAMETER_NAME = (
-    "arn:aws:ssm:us-east-2:590184055410:parameter/north-country-wild-credentials"
+    "arn:aws:ssm:us-east-1:502732585705:parameter/north_country_wild_2026_credentials"
 )
 
 
@@ -143,8 +143,13 @@ def _validate_col_names(df: pd.DataFrame, table_name: str) -> None:
         f"SELECT column_name FROM information_schema.columns where table_name = '{table_name}';",
     )
     # Column names in Postgresql are case-insensitive unless surrounded by quotes. Default to all-lowercase
-    if sorted(df.columns.str.lower().to_list()) != sorted(table_columns):
-        raise Exception("Columns in new dataframe do not match columns in table")
+    # The dataframe may hold a subset of the table's columns (inserts/upserts name their
+    # columns explicitly); omitted columns get their default / are left unchanged on update.
+    if not table_columns:
+        raise Exception(f"Table {table_name} not found")
+    unknown = set(df.columns.str.lower()) - set(table_columns)
+    if unknown:
+        raise Exception(f"Columns {sorted(unknown)} in dataframe are not in table {table_name}")
 
 
 def _make_temp_table_name():
@@ -152,27 +157,44 @@ def _make_temp_table_name():
     return f"temp_bulk_upload_{random_str}"
 
 
-def _create_upsert_conflict_statement(pkeys: List[str], columns: List[str]) -> str:
+def _create_upsert_conflict_statement(
+    pkeys: List[str], columns: List[str], do_nothing_on_conflict: bool = False
+) -> str:
     """
     ON CONFLICT (pkeys)
     DO UPDATE SET
         col1 = EXCLUDED.col1,
         col2 = EXCLUDED.col2,
         ...
+    or ON CONFLICT (pkeys) DO NOTHING (insert new rows only, leave existing ones alone)
     """
-    conflict_str = ", ".join(pkeys)
-    on_conflict = f"ON CONFLICT ({conflict_str}) DO UPDATE SET"
+    conflict_str = ", ".join(_quote(col) for col in pkeys)
     set_columns = ", ".join(
-        [f"{col} = EXCLUDED.{col}" for col in columns if col not in pkeys]
+        [f"{_quote(col)} = EXCLUDED.{_quote(col)}" for col in columns if col not in pkeys]
     )
-    return f"{on_conflict} {set_columns}"
+    if do_nothing_on_conflict or not set_columns:
+        return f"ON CONFLICT ({conflict_str}) DO NOTHING"
+    return f"ON CONFLICT ({conflict_str}) DO UPDATE SET {set_columns}"
+
+
+def _quote(column: str) -> str:
+    validate_table_name(column)
+    return f'"{column.lower()}"'
 
 
 def _create_upsert_statement(
-    table_name: str, temp_table_name: str, pkeys: List[str], columns: List[str]
+    table_name: str,
+    temp_table_name: str,
+    pkeys: List[str],
+    columns: List[str],
+    do_nothing_on_conflict: bool = False,
 ) -> str:
-    insert = f"INSERT INTO {table_name} SELECT * FROM {temp_table_name}"
-    conflict_statement = _create_upsert_conflict_statement(pkeys, columns)
+    # Name columns explicitly so dataframe column order doesn't have to match the table
+    column_list = ", ".join(_quote(col) for col in columns)
+    insert = f"INSERT INTO {table_name} ({column_list}) SELECT {column_list} FROM {temp_table_name}"
+    conflict_statement = _create_upsert_conflict_statement(
+        pkeys, columns, do_nothing_on_conflict
+    )
     return f"{insert} {conflict_statement}"
 
 
@@ -180,24 +202,38 @@ def _bulk_insert_df_with_conn(
     df: pd.DataFrame, table_name: str, conn: connection, use_custom_na_rep: bool = False
 ) -> None:
     # http://initd.org/psycopg/docs/usage.html#copy
+    # Use CSV format (not copy_from's text format) so quoted values containing
+    # commas, e.g. "name1, name2" or free-text notes, aren't split into columns
+    validate_table_name(table_name)
+    null_marker = "\\N" if use_custom_na_rep else ""
     filelike = StringIO()
-    if use_custom_na_rep:
-        df.to_csv(filelike, index=False, header=False, na_rep="\\N")
-    else:
-        df.to_csv(filelike, index=False, header=False)
+    df.to_csv(filelike, index=False, header=False, na_rep=null_marker)
 
     cursor = conn.cursor()
     try:
         filelike.seek(0)
-        cursor.copy_from(filelike, table_name, sep=",")
+        column_list = ", ".join(_quote(col) for col in df.columns)
+        cursor.copy_expert(
+            f"COPY {table_name} ({column_list}) FROM STDIN WITH (FORMAT csv, NULL '{null_marker}')",
+            filelike,
+        )
         conn.commit()
     finally:
         cursor.close()
 
 
 def upsert_from_df(
-    df: pd.DataFrame, table_name: str, pkeys: List[str], use_custom_na_rep: bool = False
+    df: pd.DataFrame,
+    table_name: str,
+    pkeys: List[str],
+    use_custom_na_rep: bool = False,
+    do_nothing_on_conflict: bool = False,
 ):
+    """
+    Upsert df into table_name. With do_nothing_on_conflict=True, only rows with new
+    primary keys are inserted and existing rows are left untouched.
+    """
+    validate_table_name(table_name)
     _validate_col_names(df, table_name)
 
     env = "north_country_wild"
@@ -205,14 +241,14 @@ def upsert_from_df(
 
     temp_table_name = _make_temp_table_name()
     upsert_statement = _create_upsert_statement(
-        table_name, temp_table_name, pkeys, df.columns
+        table_name, temp_table_name, pkeys, list(df.columns), do_nothing_on_conflict
     )
 
     exc = functools.partial(execute, env, connection=connection)
 
     try:
         exc(f"DROP TABLE IF EXISTS {temp_table_name}")
-        exc(f"CREATE TEMPORARY TABLE {temp_table_name} (LIKE {table_name});")
+        exc(f"CREATE TEMPORARY TABLE {temp_table_name} (LIKE {table_name} INCLUDING DEFAULTS);")
         _bulk_insert_df_with_conn(df, temp_table_name, connection, use_custom_na_rep)
         exc(upsert_statement)
     finally:
